@@ -1,0 +1,428 @@
+#!/usr/bin/env bash
+# ============================================================================
+# whispertranscribectl — one entry point for the Whisper-Jetson install
+# ============================================================================
+# Wraps the virtual environment, the CUDA paths, and tmux so that day-to-day
+# use never requires remembering where anything lives or activating anything
+# by hand. Every subcommand runs the venv interpreter directly, so this works
+# identically from a plain shell, cron, or a fresh SSH session.
+#
+#   whispertranscribectl start      # batch run in a detached tmux session
+#   whispertranscribectl attach     # watch it
+#   whispertranscribectl status     # is it running, how far along
+#
+# Overrides:  WHISPER_JETSON_HOME, WHISPER_TMUX_SESSION
+# ============================================================================
+
+set -uo pipefail
+
+# Resolve this script's real location, following symlinks, so the tool works
+# whether it is run as ./whispertranscribectl or via a symlink on PATH. The
+# project folder is wherever the script actually lives — there is no separate
+# install directory and therefore no copy that can drift out of date.
+SELF="${BASH_SOURCE[0]}"
+while [[ -L "$SELF" ]]; do
+    LINK="$(readlink "$SELF")"
+    if [[ "$LINK" == /* ]]; then SELF="$LINK"; else SELF="$(dirname "$SELF")/$LINK"; fi
+done
+PROJECT_DIR="${WHISPER_JETSON_HOME:-$(cd "$(dirname "$SELF")" && pwd)}"
+VENV_DIR="$PROJECT_DIR/venv"
+VENV_PY="$VENV_DIR/bin/python3"
+ENV_FILE="$PROJECT_DIR/env.sh"
+INPUT_DIR="$PROJECT_DIR/input"
+OUTPUT_DIR="$PROJECT_DIR/output"
+LOG_DIR="$PROJECT_DIR/logs"
+CONFIG="$PROJECT_DIR/config.yaml"
+SESSION="${WHISPER_TMUX_SESSION:-whisper}"
+
+# How the user invoked us, so printed hints are copy-pasteable whether the
+# tool was run as ./whispertranscribectl or through a symlink on PATH.
+CTL="$0"
+case "$CTL" in */*) ;; *) CTL="$(basename "$CTL")" ;; esac
+LAST_RUN="$LOG_DIR/.last_run"
+
+# ANSI-C quoting ($'…') puts real escape characters in these variables, so they
+# render correctly both in `echo -e` and in the heredoc used by help, which does
+# no escape interpretation of its own. Colour is dropped when not on a terminal.
+if [[ -t 1 ]]; then
+    G=$'\033[0;32m'; Y=$'\033[1;33m'; R=$'\033[0;31m'
+    C=$'\033[0;36m'; B=$'\033[1m';    NC=$'\033[0m'
+else
+    G=""; Y=""; R=""; C=""; B=""; NC=""
+fi
+info() { echo -e "${G}▸${NC} $*"; }
+warn() { echo -e "${Y}!${NC} $*"; }
+die()  { echo -e "${R}✗${NC} $*" >&2; exit 1; }
+
+# ── preconditions ───────────────────────────────────────────────────────────
+need_install() {
+    [[ -x "$VENV_PY" ]] || die "Not set up yet — no virtual environment in $PROJECT_DIR.
+   Run:  cd $PROJECT_DIR && ./01_setup.sh"
+}
+
+need_tmux() {
+    command -v tmux >/dev/null 2>&1 || die "tmux is not installed.
+   Run:  sudo apt install -y tmux"
+}
+
+session_running() { tmux has-session -t "$SESSION" 2>/dev/null; }
+
+# CUDA lives outside the venv and is not on PATH by default on JetPack.
+load_env() {
+    if [[ -f "$ENV_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$ENV_FILE"
+    fi
+}
+
+# ── commands ────────────────────────────────────────────────────────────────
+
+cmd_start() {
+    need_install; need_tmux
+    if session_running; then
+        die "A run is already in progress in tmux session '$SESSION'.
+   Watch it :  $CTL attach
+   Stop it  :  $CTL stop"
+    fi
+
+    local scan="$INPUT_DIR"
+    [[ $# -gt 0 && -d "$1" ]] && scan="$1"
+    local count
+    count=$(find "$scan" -maxdepth 1 -type f \
+        \( -iname '*.mp3' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*.flac' \
+           -o -iname '*.ogg' -o -iname '*.wma' -o -iname '*.webm' \) 2>/dev/null | wc -l)
+    if [[ "$count" -eq 0 ]]; then
+        warn "No audio files in $scan — nothing to do."
+        return 0
+    fi
+
+    mkdir -p "$LOG_DIR"
+    local log="$LOG_DIR/batch_$(date +%Y%m%d_%H%M%S).log"
+    echo "$log" > "$LAST_RUN"
+
+    # Point the run at this install's directories explicitly rather than
+    # relying on defaults, so WHISPER_JETSON_HOME is honoured. A directory
+    # given as the first argument overrides the default input directory.
+    local src="$INPUT_DIR"
+    if [[ $# -gt 0 && -d "$1" ]]; then
+        src="$1"; shift
+    fi
+
+    # printf %q quotes every argument, so filenames and flags with spaces or
+    # shell metacharacters survive the trip through tmux's shell.
+    local cmd
+    # -u forces unbuffered output. Piped to tee, Python would otherwise block-
+    # buffer, and a process killed hard (OOM) would take its explanation with it.
+    cmd=$(printf '%q ' "$VENV_PY" -u "$PROJECT_DIR/batch_transcribe.py" \
+                       "$src" -o "$OUTPUT_DIR" "$@")
+
+    # The exit code is written into the log as the last line so `status` can
+    # report the outcome after the session has gone away.
+    tmux new-session -d -s "$SESSION" -n batch \
+        "bash -lc $(printf '%q' "
+            [[ -f '$ENV_FILE' ]] && source '$ENV_FILE'
+            set -o pipefail
+            $cmd 2>&1 | tee -a '$log'
+            printf '\n=== whispertranscribectl: finished, exit code %s ===\n' \"\${PIPESTATUS[0]}\" | tee -a '$log'
+        ")" || die "Failed to start the tmux session."
+
+    info "Started batch run of $count file(s) in tmux session '${B}$SESSION${NC}'."
+    echo "   Watch  :  $CTL attach     (detach again with Ctrl-b d)"
+    echo "   Follow :  $CTL logs -f"
+    echo "   Log    :  $log"
+    echo
+    echo "   The session survives disconnection, so it is safe to close SSH."
+}
+
+cmd_attach() {
+    need_tmux
+    session_running || die "No run in progress. Start one with: $CTL start"
+    echo "Detach with Ctrl-b then d (this leaves the run going)."
+    sleep 1
+    tmux attach-session -t "$SESSION"
+}
+
+cmd_stop() {
+    need_tmux
+    session_running || { info "No run in progress."; return 0; }
+
+    # Ctrl-C first: batch_transcribe writes a manifest after each file, so an
+    # interrupted run loses only the file currently being decoded. Everything
+    # already finished is recorded and will be skipped on the next run.
+    info "Interrupting the run (already-finished files are kept) …"
+    tmux send-keys -t "$SESSION" C-c 2>/dev/null
+
+    local waited=0
+    while session_running && [[ "$waited" -lt 20 ]]; do
+        sleep 1; waited=$((waited + 1))
+    done
+
+    if session_running; then
+        warn "Still running after ${waited}s — killing the session."
+        tmux kill-session -t "$SESSION" 2>/dev/null
+    fi
+    info "Stopped. Resume with: $CTL start"
+}
+
+cmd_status() {
+    echo
+    echo -e "${C}${B}  Whisper-Jetson status${NC}"
+    echo -e "${C}  ═══════════════════════════════════════════${NC}"
+
+    # Install
+    if [[ -x "$VENV_PY" ]]; then
+        local tv wv
+        tv=$("$VENV_PY" -c "import torch;print(torch.__version__)" 2>/dev/null || echo "not importable")
+        wv=$("$VENV_PY" -c "
+import whisper
+try:
+    import importlib.metadata as m
+    print(m.version('openai-whisper'))
+except Exception:
+    print('installed (version unknown)')
+" 2>/dev/null || echo "not importable")
+        echo -e "  install : ${G}present${NC}  ($PROJECT_DIR)"
+        echo    "  torch   : $tv"
+        echo    "  whisper : $wv"
+    else
+        echo -e "  install : ${R}missing${NC} — run: ./01_setup.sh"
+        echo; return 1
+    fi
+
+    # Queue
+    local queued done_count
+    queued=$(find "$INPUT_DIR" -maxdepth 1 -type f \
+        \( -iname '*.mp3' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*.flac' \
+           -o -iname '*.ogg' -o -iname '*.wma' -o -iname '*.webm' \) 2>/dev/null | wc -l)
+    done_count=$(find "$OUTPUT_DIR" -maxdepth 1 -name '.*.manifest.json' 2>/dev/null | wc -l)
+    echo    "  input   : $queued audio file(s) in $INPUT_DIR"
+    echo    "  output  : $done_count transcript set(s) in $OUTPUT_DIR"
+
+    # Run state
+    echo
+    if session_running; then
+        echo -e "  run     : ${G}in progress${NC}  (tmux session '$SESSION')"
+        if [[ -f "$LAST_RUN" ]]; then
+            local log; log=$(cat "$LAST_RUN")
+            local cur; cur=$(grep -oE '\[[0-9]+/[0-9]+\] .*' "$log" 2>/dev/null | tail -1)
+            [[ -n "$cur" ]] && echo "  current : $cur"
+        fi
+        echo "            attach: $CTL attach"
+    else
+        echo -e "  run     : ${Y}idle${NC}"
+        if [[ -f "$LAST_RUN" ]]; then
+            local log; log=$(cat "$LAST_RUN")
+            if [[ -f "$log" ]]; then
+                local code; code=$(grep -oE 'exit code [0-9]+' "$log" 2>/dev/null | tail -1 | grep -oE '[0-9]+')
+                if [[ -n "$code" ]] && [[ "$code" -eq 0 ]]; then
+                    echo -e "  last    : ${G}completed cleanly${NC}  ($(basename "$log"))"
+                elif [[ -n "$code" ]]; then
+                    echo -e "  last    : ${R}exited with code $code${NC}  ($(basename "$log"))"
+                    # 128+N means the process was killed by signal N. 137 is
+                    # SIGKILL, which on this board almost always means the
+                    # kernel OOM killer, not a bug in the transcript code.
+                    case "$code" in
+                        137) echo -e "            ${Y}killed (SIGKILL) — almost certainly out of memory.${NC}"
+                             echo    "            Check: dmesg | grep -i 'killed process'"
+                             echo    "            Then:  $CTL start --beam-size 1" ;;
+                        139) echo -e "            ${Y}segmentation fault — check: $CTL health${NC}" ;;
+                        134) echo -e "            ${Y}aborted (SIGABRT), typically a CUDA/driver abort.${NC}"
+                             echo    "            Check: $CTL health" ;;
+                        143) echo -e "            ${Y}terminated (SIGTERM) — stopped by something else.${NC}" ;;
+                    esac
+                    echo    "            Detail: $CTL logs"
+                else
+                    echo -e "  last    : ${Y}ended without finishing${NC}  ($(basename "$log"))"
+                    echo    "            No exit marker — the session was killed outright."
+                    echo    "            Check: dmesg | grep -i 'killed process'"
+                fi
+            fi
+        fi
+    fi
+    echo
+}
+
+cmd_logs() {
+    local follow=0
+    [[ "${1:-}" == "-f" || "${1:-}" == "--follow" ]] && follow=1
+
+    local log=""
+    [[ -f "$LAST_RUN" ]] && log=$(cat "$LAST_RUN")
+    if [[ -z "$log" || ! -f "$log" ]]; then
+        log=$(find "$LOG_DIR" -maxdepth 1 -name '*.log' -printf '%T@ %p\n' 2>/dev/null \
+              | sort -rn | head -1 | cut -d' ' -f2-)
+    fi
+    [[ -n "$log" && -f "$log" ]] || die "No logs found in $LOG_DIR."
+
+    echo "── $log"
+    if [[ "$follow" -eq 1 ]]; then
+        tail -f -n 40 "$log"
+    else
+        tail -n 40 "$log"
+    fi
+}
+
+cmd_batch()  { need_install; load_env; exec "$VENV_PY" -u "$PROJECT_DIR/batch_transcribe.py" "$@"; }
+cmd_run()    { need_install; load_env; exec "$VENV_PY" -u "$PROJECT_DIR/transcribe.py" "$@"; }
+cmd_test()   { need_install; exec "$VENV_PY" -u "$PROJECT_DIR/04_tests.py" "$@"; }
+
+cmd_health() {
+    [[ -f "$PROJECT_DIR/02_healthcheck.sh" ]] || die "02_healthcheck.sh is not installed."
+    exec bash "$PROJECT_DIR/02_healthcheck.sh"
+}
+
+cmd_smoke() {
+    [[ -f "$PROJECT_DIR/03_smoke_test.sh" ]] || die "03_smoke_test.sh is not installed."
+    exec bash "$PROJECT_DIR/03_smoke_test.sh"
+}
+
+cmd_gpu() {
+    [[ -f "$PROJECT_DIR/monitor_gpu.sh" ]] || die "monitor_gpu.sh is not installed."
+    exec bash "$PROJECT_DIR/monitor_gpu.sh"
+}
+
+cmd_config() {
+    case "${1:-show}" in
+        path) echo "$CONFIG" ;;
+        show) [[ -f "$CONFIG" ]] || die "No config at $CONFIG"; cat "$CONFIG" ;;
+        edit)
+            [[ -f "$CONFIG" ]] || die "No config at $CONFIG"
+            local before after
+            before=$(sha256sum "$CONFIG" | cut -d' ' -f1)
+            "${EDITOR:-nano}" "$CONFIG"
+            after=$(sha256sum "$CONFIG" | cut -d' ' -f1)
+            if [[ "$before" == "$after" ]]; then
+                info "No changes."
+            else
+                cmd_config check
+            fi
+            ;;
+        check)
+            need_install
+            # Validate through the same code path the transcribers use, so a
+            # typo is caught here rather than after a batch has been queued.
+            if "$VENV_PY" -c "
+import sys; sys.path.insert(0, '$PROJECT_DIR')
+from transcribe import load_config, validate_config
+validate_config(load_config(__import__('pathlib').Path('$CONFIG')))
+print('config is valid')
+"; then
+                info "Config accepted."
+            else
+                die "Config is invalid — fix the errors above before running a batch."
+            fi
+            ;;
+        *) die "Usage: $CTL config [show|edit|check|path]" ;;
+    esac
+}
+
+cmd_shell() {
+    need_install
+    info "Entering a shell with the venv and CUDA paths active. 'exit' to leave."
+    exec bash --rcfile <(echo "
+        [[ -f ~/.bashrc ]] && source ~/.bashrc
+        [[ -f '$ENV_FILE' ]] && source '$ENV_FILE'
+        PS1='(whisper) \w\$ '
+    ")
+}
+
+cmd_doctor() {
+    echo
+    echo -e "${C}${B}  Diagnostics${NC}"
+    echo -e "${C}  ═══════════════════════════════════════════${NC}"
+    local ok=0 bad=0
+    probe() {
+        local label="$1"; shift
+        if "$@" >/dev/null 2>&1; then
+            echo -e "  ${G}✓${NC}  $label"; ok=$((ok+1))
+        else
+            echo -e "  ${R}✗${NC}  $label"; bad=$((bad+1))
+        fi
+    }
+    probe "venv interpreter"        test -x "$VENV_PY"
+    probe "torch imports"           "$VENV_PY" -c "import torch"
+    probe "CUDA available to torch" "$VENV_PY" -c "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 1)"
+    probe "whisper imports"         "$VENV_PY" -c "import whisper"
+    probe "pyyaml imports"          "$VENV_PY" -c "import yaml"
+    probe "ffmpeg present"          command -v ffmpeg
+    probe "tmux present"            command -v tmux
+    probe "config readable"         test -r "$CONFIG"
+    probe "input dir writable"      test -w "$INPUT_DIR"
+    probe "output dir writable"     test -w "$OUTPUT_DIR"
+
+    echo
+    local free
+    free=$(df -h "$PROJECT_DIR" 2>/dev/null | awk 'NR==2 {print $4" free of "$2}')
+    echo "  disk    : ${free:-unknown}"
+    echo
+    if [[ "$bad" -eq 0 ]]; then
+        echo -e "  ${G}All $ok checks passed.${NC}"
+        echo "  For the full hardware verification: $CTL health"
+    else
+        echo -e "  ${G}$ok passed${NC}, ${R}$bad failed${NC}."
+        echo "  For detail on the failures:        $CTL health"
+    fi
+    echo
+    [[ "$bad" -eq 0 ]]
+}
+
+cmd_help() {
+    cat <<EOF
+
+  ${B}whispertranscribectl${NC} — Whisper on Jetson Orin
+
+  ${C}Running work${NC}
+    start [ARGS...]     Batch-transcribe $INPUT_DIR in a detached tmux
+                        session. Survives disconnection. Extra arguments go
+                        to batch_transcribe.py (e.g. --format all --force).
+    attach              Attach to the running session (Ctrl-b d to detach).
+    stop                Interrupt the run. Finished files are kept and will
+                        be skipped when you start again.
+    status              Install state, queue depth, and run progress.
+    logs [-f]           Show, or follow, the current run's log.
+
+  ${C}One-off jobs (foreground)${NC}
+    run FILE [ARGS...]  Transcribe a single file.
+    batch [ARGS...]     Batch run in this terminal instead of tmux.
+
+  ${C}Configuration${NC}
+    config show|edit|check|path
+
+  ${C}Verification${NC}
+    doctor              Fast local checks.
+    health              Full health check, including a real GPU kernel launch.
+    test                Unit suite (no GPU needed).
+    smoke               End-to-end test: synthesise audio and transcribe it.
+
+  ${C}Other${NC}
+    gpu                 Live GPU / RAM / thermal monitor.
+    shell               Subshell with the venv and CUDA paths active.
+    help
+
+  Examples:
+    cp ~/podcasts/*.mp3 $INPUT_DIR/
+    $CTL start --format all
+    $CTL logs -f
+
+EOF
+}
+
+# ── dispatch ────────────────────────────────────────────────────────────────
+case "${1:-help}" in
+    start)   shift; cmd_start "$@" ;;
+    attach)  shift; cmd_attach "$@" ;;
+    stop)    shift; cmd_stop "$@" ;;
+    status)  shift; cmd_status "$@" ;;
+    logs)    shift; cmd_logs "$@" ;;
+    run)     shift; cmd_run "$@" ;;
+    batch)   shift; cmd_batch "$@" ;;
+    config)  shift; cmd_config "$@" ;;
+    doctor)  shift; cmd_doctor "$@" ;;
+    health)  shift; cmd_health "$@" ;;
+    test)    shift; cmd_test "$@" ;;
+    smoke)   shift; cmd_smoke "$@" ;;
+    gpu)     shift; cmd_gpu "$@" ;;
+    shell)   shift; cmd_shell "$@" ;;
+    help|-h|--help) cmd_help ;;
+    *) echo "Unknown command: $1" >&2; cmd_help; exit 1 ;;
+esac

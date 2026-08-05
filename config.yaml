@@ -1,0 +1,72 @@
+# ============================================================================
+# config.yaml — Whisper settings for Jetson Orin Nano Super 8 GB (JetPack 7)
+# ============================================================================
+# Read automatically by transcribe.py and batch_transcribe.py.
+# CLI flags override anything here. Unknown keys are warned about and ignored.
+#
+# Values are strictly validated before use. Malformed YAML or an invalid value
+# causes an immediate exit rather than a silent fallback to defaults, so you
+# never transcribe hours of audio with settings you did not choose.
+# ============================================================================
+
+# ── Model ───────────────────────────────────────────────────────────────────
+# Valid names come from your installed Whisper build:
+#   ./whispertranscribectl shell
+#   python3 -c "import whisper; print(whisper.available_models())"
+#
+# VRAM (fp16), per OpenAI's Whisper model card:
+#   tiny.en    ~1 GB
+#   base.en    ~1 GB
+#   small.en   ~2 GB   ← recommended
+#   medium.en  ~5 GB   ← headless only; will OOM with a desktop session
+#   large-v3  ~10 GB   ← does not fit on this board
+#
+# The Orin Nano Super shares 8 GB between CPU and GPU. A desktop session
+# leaves ~6-6.5 GB usable, so small.en is the practical ceiling.
+model: "small.en"
+
+# ── Paths ───────────────────────────────────────────────────────────────────
+# Relative paths are resolved against the folder containing these scripts, so
+# the whole install stays self-contained and can be moved or deleted wholesale.
+# Absolute paths are honoured as given — useful for putting output on a
+# larger disk or an external drive.
+model_dir: "models"
+input_dir: "input"
+output_dir: "output"
+
+# ── Device ──────────────────────────────────────────────────────────────────
+# "cuda" → Orin integrated GPU (sm_87);  "cpu" → ARM Cortex-A78AE cores.
+# GPU is roughly 4-8× faster. Must be exactly "cuda" or "cpu".
+device: "cuda"
+
+# Half-precision roughly halves VRAM with negligible quality loss.
+# Applies only when device is cuda. Must be true or false (not "true").
+fp16: true
+
+# ── Decode parameters ──────────────────────────────────────────────────────
+# Higher beam = better quality, more VRAM. 3 is safe on 8 GB.
+# Must be a positive integer (booleans are rejected).
+beam_size: 3
+
+# Candidates sampled at each temperature. Positive integer.
+best_of: 3
+
+# Whisper retries with rising temperature when a decode fails its thresholds.
+# Must be a non-empty list of numbers (or a single number).
+temperature: [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+
+# Feed the previous segment's text as context for the next one. Improves
+# continuity on long podcasts; set false if you see hallucinated repeats
+# during silence. Must be true or false.
+condition_on_previous_text: true
+
+# Print each segment, with its timestamp, as soon as it is decoded rather than
+# only writing files at the end. Useful when watching a single long file; noisy
+# for large unattended batches. The CLI flag -v/--verbose sets this per run.
+verbose: false
+
+# Per-word rather than per-segment timing. When true, SRT and TSV contain one
+# entry per word. Batch mode records this per output format, so flipping it
+# re-transcribes SRT/TSV/JSON while leaving an existing TXT alone (a .txt is
+# one line per segment either way). Must be true or false.
+word_timestamps: false
